@@ -266,6 +266,52 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(d["payable"], before["payable"])
 
 
+class Users:
+    def test_7_users_and_throttle(self):
+        c = self.c
+        uid = c.post("/api/users", {"login": "manager2", "name": "Второй продажник", "role": "sales", "password": "secret123"})["id"]
+        c2 = Client(c.base)
+        self.assertEqual(c2.post("/api/login", {"login": "manager2", "password": "secret123"})["role"], "sales")
+        self.assertEqual(c2.call("POST", "/api/users", {"login": "x123", "role": "sales", "password": "secret123"}, ok=False)["_status"], 403)
+        c.call("DELETE", f"/api/users/{uid}")
+        self.assertEqual(c2.call("GET", "/api/me", ok=False)["_status"], 401)
+        c3 = Client(c.base)
+        codes = [c3.call("POST", "/api/login", {"login": "supply", "password": "wrong"}, ok=False)["_status"] for _ in range(6)]
+        self.assertEqual(codes, [401] * 5 + [429])
+        server.FAILED_LOGINS.clear()
+
+
+Acceptance.test_7_users_and_throttle = Users.test_7_users_and_throttle
+
+
+class Wsgi(unittest.TestCase):
+    def test_wsgi_first_run(self):
+        import importlib
+        import io
+        tmp = tempfile.mkdtemp()
+        os.environ["SALES_DB"] = os.path.join(tmp, "w.db")
+        os.environ["SALES_PASSWORD_FILE"] = os.path.join(tmp, "pw.txt")
+        saved = server.CON
+        try:
+            import wsgi
+            importlib.reload(wsgi)
+            line = next(l for l in open(os.environ["SALES_PASSWORD_FILE"], encoding="utf-8") if l.startswith("director\t"))
+            pw = line.split("\t")[1]
+            self.assertNotEqual(pw, db.DEFAULT_PASSWORD)
+            out = {}
+            body = json.dumps({"login": "director", "password": pw}).encode()
+            env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/api/login", "CONTENT_LENGTH": str(len(body)),
+                   "wsgi.input": io.BytesIO(body), "wsgi.url_scheme": "https"}
+            res = b"".join(wsgi.application(env, lambda st, h: out.update(st=st, h=dict(h))))
+            self.assertEqual(out["st"], "200 OK")
+            self.assertIn("Secure", out["h"]["Set-Cookie"])
+            self.assertEqual(json.loads(res)["role"], "director")
+        finally:
+            server.CON = saved
+            os.environ.pop("SALES_DB")
+            os.environ.pop("SALES_PASSWORD_FILE")
+
+
 class XlsxReader(unittest.TestCase):
     def test_xlsx(self):
         import io

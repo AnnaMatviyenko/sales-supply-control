@@ -932,17 +932,27 @@ R('/settings', async () => {
     <form id="pwF" class="card" onsubmit="event.preventDefault();pwSave()"><h3 style="margin-top:0">Сменить мой пароль</h3><div class="form-grid">
       <label>Текущий пароль<input type="password" name="old" required autocomplete="current-password"></label><label>Новый пароль (от 6 символов)<input type="password" name="new" required autocomplete="new-password"></label></div>
       <div class="row" style="margin-top:14px"><button class="btn primary">Сменить пароль</button></div></form>
-    ${dir ? `<div class="card"><h3 style="margin-top:0">Пользователи</h3><table><thead><tr><th>Логин</th><th>Имя</th><th>Роль</th><th></th></tr></thead><tbody>
+    ${dir ? `<div class="card"><div class="row"><h3 style="margin-top:0">Пользователи</h3><span class="spacer"></span><button class="btn primary small" onclick="userNew()">+ Пользователь</button></div><table><thead><tr><th>Логин</th><th>Имя</th><th>Роль</th><th></th></tr></thead><tbody>
       ${S.meta.users.map((u) => `<tr><td>${esc(u.login)}</td><td>${esc(u.name)}</td><td>${ROLE[u.role]}</td><td><button class="btn small" onclick="userForm(${u.id})">Изменить</button></td></tr>`).join('')}</tbody></table></div>` : ''}`);
 });
 async function setSave() { await run(() => PUT('/api/settings', formData($('#setF'))), 'Настройки сохранены'); router(); }
 async function pwSave() { await run(() => POST('/api/password', formData($('#pwF'))), 'Пароль изменён'); $('#pwF').reset(); }
+const roleSelect = (sel) => `<label>Роль<select name="role">${Object.entries(ROLE).map(([k, v]) => `<option value="${k}" ${sel === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>`;
 function userForm(id) {
   const u = S.meta.users.find((x) => x.id === id);
   openModal(`<h2>Пользователь ${esc(u.login)}</h2><form id="uF" onsubmit="event.preventDefault();userSave(${id})"><div class="form-grid">
-    <label>Имя<input name="name" value="${esc(u.name)}"></label><label>Новый пароль (пусто — не менять)<input name="password" type="password" autocomplete="new-password"></label></div>
-    <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
+    <label>Имя<input name="name" value="${esc(u.name)}"></label>${roleSelect(u.role)}<label>Новый пароль (пусто — не менять)<input name="password" type="password" autocomplete="new-password"></label></div>
+    <div class="modal-actions">${id !== S.user.id ? `<button type="button" class="btn danger" onclick="userDel(${id})">Удалить</button><span class="spacer"></span>` : ''}<button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
 }
+function userNew() {
+  openModal(`<h2>Новый пользователь</h2><form id="uN" onsubmit="event.preventDefault();userCreate()"><div class="form-grid">
+    <label>Логин (латиницей)<input name="login" required autocomplete="off"></label><label>Имя<input name="name" required></label>${roleSelect('sales')}
+    <label>Пароль (от 6 символов)<input name="password" type="password" required autocomplete="new-password"></label></div>
+    <p class="muted small">Сообщите сотруднику ссылку на сайт, логин и пароль лично. Он сможет сменить пароль в «Настройках».</p>
+    <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Создать</button></div></form>`);
+}
+async function userCreate() { await run(() => POST('/api/users', formData($('#uN'))), 'Пользователь создан'); closeModal(); router(); }
+async function userDel(id) { if (!confirm('Удалить пользователя? Он больше не сможет войти.')) return; await run(() => DEL('/api/users/' + id), 'Удалено'); closeModal(); router(); }
 async function userSave(id) { await run(() => PUT('/api/users/' + id, formData($('#uF'))), 'Сохранено'); closeModal(); router(); }
 
 start();

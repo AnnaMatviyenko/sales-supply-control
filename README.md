@@ -34,7 +34,19 @@ python3 app/server.py --port 8765 --db data/demo.db --demo
 
 Все работают с одной базой (файл SQLite) на одном сервере. Варианты:
 - **Локальная сеть:** запустить на постоянно включённом компьютере, остальные открывают его IP.
-- **Интернет:** небольшой VPS с Python за HTTPS-прокси (nginx или Caddy) и `python3 app/server.py --host 127.0.0.1` как systemd-сервис. Без HTTPS открывать сервер в интернет нельзя.
+- **Интернет (PythonAnywhere, бесплатно):**
+  1. Bash-консоль: `git clone https://github.com/AnnaMatviyenko/sales-supply-control.git`
+  2. Web → Add a new web app → Manual configuration → Python 3.10.
+  3. В WSGI-файле оставить:
+     ```python
+     import sys
+     sys.path.insert(0, "/home/ЛОГИН/sales-supply-control/app")
+     from wsgi import application
+     ```
+  4. Web → Force HTTPS: включить → Reload.
+  5. При первом запуске создаются случайные пароли в `sales-supply-control/data/initial_passwords.txt` (Files). Войдите, смените пароли, удалите файл. Новых сотрудников добавляет руководитель: «Настройки → + Пользователь».
+  6. Обновление кода: в консоли `cd sales-supply-control && git pull`, затем Reload.
+- **Свой сервер:** `app/wsgi.py` подходит для любого WSGI-сервера (gunicorn, uWSGI) за HTTPS-прокси. Без HTTPS открывать сервер в интернет нельзя.
 
 Резервная копия: файл `data/data.db`. Копировать при остановленном сервере или через `sqlite3 data/data.db ".backup backup.db"`.
 

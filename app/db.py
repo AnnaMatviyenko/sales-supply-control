@@ -106,15 +106,25 @@ def connect(path=None):
     return con
 
 
-def init(con, with_users=True):
+def init(con, with_users=True, password_file=None):
+    """password_file: если задан, начальные пароли генерируются случайно и записываются в этот файл
+    (для размещения в интернете), иначе используется DEFAULT_PASSWORD."""
     con.executescript(SCHEMA)
     for k, v in DEFAULT_SETTINGS.items():
         con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, json.dumps(v)))
     if with_users and not con.execute("SELECT 1 FROM users").fetchone():
+        lines = []
         for login, name, role in DEFAULT_USERS:
+            pw = secrets.token_urlsafe(9) if password_file else DEFAULT_PASSWORD
             salt = secrets.token_hex(8)
             con.execute("INSERT INTO users(login, name, role, pw_hash, salt) VALUES(?,?,?,?,?)",
-                        (login, name, role, hash_pw(DEFAULT_PASSWORD, salt), salt))
+                        (login, name, role, hash_pw(pw, salt), salt))
+            lines.append(f"{login}\t{pw}\t{name}")
+        if password_file:
+            with open(password_file, "w", encoding="utf-8") as f:
+                f.write("Начальные пароли. Войдите, смените пароли в «Настройках» и удалите этот файл.\n\n")
+                f.write("\n".join(lines) + "\n")
+            os.chmod(password_file, 0o600)
     if not con.execute("SELECT 1 FROM warehouses").fetchone():
         for n in ("Склад 1", "Склад 2", "Склад 3"):
             con.execute("INSERT INTO warehouses(name) VALUES(?)", (n,))

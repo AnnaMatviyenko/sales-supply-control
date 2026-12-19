@@ -10,6 +10,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 import traceback
 import zipfile
 from datetime import date, datetime, timedelta
@@ -79,11 +80,22 @@ def route(method, pattern, auth=True):
 
 
 # ---------- auth ----------
+FAILED_LOGINS = {}   # login -> [время неудачных попыток]
+MAX_FAILS, FAIL_WINDOW = 5, 900
+
+
 @route("POST", "/api/login", auth=False)
 def api_login(con, user, body, q, h):
-    u = row(con, "SELECT * FROM users WHERE login=?", ((body.get("login") or "").strip(),))
+    login = (body.get("login") or "").strip()
+    t = time.time()
+    fails = [x for x in FAILED_LOGINS.get(login.lower(), []) if t - x < FAIL_WINDOW]
+    if len(fails) >= MAX_FAILS:
+        raise ApiError("Слишком много неудачных попыток. Попробуйте через 15 минут.", 429)
+    u = row(con, "SELECT * FROM users WHERE login=?", (login,))
     if not u or db.hash_pw(body.get("password") or "", u["salt"]) != u["pw_hash"]:
+        FAILED_LOGINS[login.lower()] = fails + [t]
         raise ApiError("Неверный логин или пароль", 401)
+    FAILED_LOGINS.pop(login.lower(), None)
     token = secrets.token_hex(24)
     con.execute("INSERT INTO sessions(token, user_id, created) VALUES(?,?,?)", (token, u["id"], now()))
     con.commit()
@@ -1022,11 +1034,42 @@ def api_users(con, user, body, q, h):
     return rows(con, "SELECT id, login, name, role FROM users ORDER BY id")
 
 
+@route("POST", "/api/users")
+def api_user_create(con, user, body, q, h):
+    require_role(user, "director")
+    login = (body.get("login") or "").strip()
+    need(re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", login or ""), "Логин: 3–32 латинских буквы, цифры, точка, дефис или подчёркивание")
+    need(not row(con, "SELECT 1 FROM users WHERE login=?", (login,)), "Пользователь с таким логином уже есть")
+    need(body.get("role") in ("sales", "supply", "director"), "Укажите роль")
+    pw = body.get("password") or ""
+    need(len(pw) >= 6, "Пароль должен быть не короче 6 символов")
+    salt = secrets.token_hex(8)
+    cur = con.execute("INSERT INTO users(login, name, role, pw_hash, salt) VALUES(?,?,?,?,?)",
+                      (login, (body.get("name") or login).strip(), body["role"], db.hash_pw(pw, salt), salt))
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("DELETE", r"/api/users/(\d+)")
+def api_user_delete(con, user, body, q, h, uid):
+    require_role(user, "director")
+    need(uid != user["id"], "Нельзя удалить самого себя")
+    con.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    con.execute("DELETE FROM users WHERE id=?", (uid,))
+    con.commit()
+    return {"ok": True}
+
+
 @route("PUT", r"/api/users/(\d+)")
 def api_user_update(con, user, body, q, h, uid):
     require_role(user, "director")
     if body.get("name"):
         con.execute("UPDATE users SET name=? WHERE id=?", (body["name"].strip(), uid))
+    if body.get("role"):
+        need(body["role"] in ("sales", "supply", "director"), "Неверная роль")
+        if uid == user["id"] and body["role"] != "director":
+            raise ApiError("Нельзя снять с себя роль руководителя")
+        con.execute("UPDATE users SET role=? WHERE id=?", (body["role"], uid))
     if body.get("password"):
         need(len(body["password"]) >= 6, "Пароль должен быть не короче 6 символов")
         salt = secrets.token_hex(8)
@@ -1055,6 +1098,77 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; cha
         ".json": "application/json", ".webmanifest": "application/manifest+json", ".ico": "image/x-icon"}
 
 
+class Ctx:
+    """Контекст запроса, общий для встроенного сервера и WSGI."""
+    def __init__(self, token, secure):
+        self.token, self.secure, self.set_cookie = token, secure, None
+
+
+def _json(code, payload, extra=None):
+    data = json.dumps(payload, ensure_ascii=False, default=str).encode()
+    return code, "application/json; charset=utf-8", data, extra or {}
+
+
+def _static(path):
+    if path in ("/", ""):
+        path = "/index.html"
+    full = os.path.normpath(os.path.join(STATIC, path.lstrip("/")))
+    if not full.startswith(STATIC) or not os.path.isfile(full):
+        full = os.path.join(STATIC, "index.html")
+    with open(full, "rb") as f:
+        return 200, MIME.get(os.path.splitext(full)[1], "application/octet-stream"), f.read(), {}
+
+
+def dispatch(method, raw_path, cookie_header, body_bytes, secure=False):
+    """Обрабатывает запрос; возвращает (код, content-type, тело, доп. заголовки)."""
+    url = urlparse(raw_path)
+    if not url.path.startswith("/api/"):
+        if method != "GET":
+            return _json(405, {"error": "Method not allowed"})
+        return _static(url.path)
+    q = parse_qs(url.query)
+    body = {}
+    if body_bytes:
+        try:
+            body = json.loads(body_bytes.decode("utf-8"))
+        except ValueError:
+            return _json(400, {"error": "Некорректный JSON"})
+    cookie = SimpleCookie(cookie_header or "")
+    ctx = Ctx(cookie["sid"].value if "sid" in cookie else None, secure)
+    for m, rx, fn, auth in ROUTES:
+        if m != method:
+            continue
+        mt = rx.match(url.path)
+        if not mt:
+            continue
+        with LOCK:
+            try:
+                user = None
+                if auth:
+                    user = row(CON, "SELECT u.id, u.login, u.name, u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?",
+                               (ctx.token or "",))
+                    if not user:
+                        return _json(401, {"error": "Требуется вход"})
+                args = [int(g) for g in mt.groups()]
+                res = fn(CON, user, body, q, ctx, *args)
+                cookie_out = ctx.set_cookie
+                if cookie_out and secure:
+                    cookie_out += "; Secure"
+                return _json(200, res, {"Set-Cookie": cookie_out} if cookie_out else None)
+            except ApiError as e:
+                CON.rollback()
+                return _json(e.code, {"error": str(e)})
+            except Exception as e:  # noqa: BLE001
+                CON.rollback()
+                traceback.print_exc()
+                return _json(500, {"error": f"Внутренняя ошибка: {e}"})
+    return _json(404, {"error": "Не найдено"})
+
+
+SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin"}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "SalesControl/1.0"
 
@@ -1063,70 +1177,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
 
-    def _send(self, code, payload, ctype="application/json; charset=utf-8", extra=None):
-        data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False, default=str).encode()
+    def _handle(self, method):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        secure = self.headers.get("X-Forwarded-Proto") == "https"
+        code, ctype, data, extra = dispatch(method, self.path, self.headers.get("Cookie"), body, secure)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
+        for k, v in {**SECURITY_HEADERS, **extra}.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
-
-    def _static(self, path):
-        if path in ("/", ""):
-            path = "/index.html"
-        full = os.path.normpath(os.path.join(STATIC, path.lstrip("/")))
-        if not full.startswith(STATIC) or not os.path.isfile(full):
-            full = os.path.join(STATIC, "index.html")
-        with open(full, "rb") as f:
-            self._send(200, f.read(), MIME.get(os.path.splitext(full)[1], "application/octet-stream"))
-
-    def _handle(self, method):
-        url = urlparse(self.path)
-        if not url.path.startswith("/api/"):
-            if method != "GET":
-                return self._send(405, {"error": "Method not allowed"})
-            return self._static(url.path)
-        q = parse_qs(url.query)
-        body = {}
-        if method in ("POST", "PUT", "DELETE"):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n:
-                try:
-                    body = json.loads(self.rfile.read(n).decode("utf-8"))
-                except ValueError:
-                    return self._send(400, {"error": "Некорректный JSON"})
-        cookie = SimpleCookie(self.headers.get("Cookie") or "")
-        self.token = cookie["sid"].value if "sid" in cookie else None
-        self.set_cookie = None
-        for m, rx, fn, auth in ROUTES:
-            if m != method:
-                continue
-            mt = rx.match(url.path)
-            if not mt:
-                continue
-            with LOCK:
-                try:
-                    user = None
-                    if auth:
-                        user = row(CON, "SELECT u.id, u.login, u.name, u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?",
-                                   (self.token or "",))
-                        if not user:
-                            return self._send(401, {"error": "Требуется вход"})
-                    args = [int(g) for g in mt.groups()]
-                    res = fn(CON, user, body, q, self, *args)
-                    extra = {"Set-Cookie": self.set_cookie} if self.set_cookie else None
-                    return self._send(200, res, extra=extra)
-                except ApiError as e:
-                    CON.rollback()
-                    return self._send(e.code, {"error": str(e)})
-                except Exception as e:  # noqa: BLE001
-                    CON.rollback()
-                    traceback.print_exc()
-                    return self._send(500, {"error": f"Внутренняя ошибка: {e}"})
-        return self._send(404, {"error": "Не найдено"})
 
     def do_GET(self):
         self._handle("GET")
@@ -1141,6 +1203,14 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
 
+def open_db(path=None, password_file=None):
+    """Открывает базу и выполняет начальную настройку (используется и WSGI)."""
+    global CON
+    CON = db.connect(path)
+    db.init(CON, password_file=password_file)
+    return CON
+
+
 def main():
     global CON
     ap = argparse.ArgumentParser(description="Контроль продаж, снабжения и складов")
@@ -1149,8 +1219,7 @@ def main():
     ap.add_argument("--db", default=None, help="путь к файлу базы SQLite")
     ap.add_argument("--demo", action="store_true", help="заполнить пустую базу демонстрационными данными")
     a = ap.parse_args()
-    CON = db.connect(a.db)
-    db.init(CON)
+    open_db(a.db)
     if a.demo:
         import demo
         if demo.seed(CON):
